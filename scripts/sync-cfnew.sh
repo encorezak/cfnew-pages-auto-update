@@ -2,88 +2,51 @@
 
 set -euo pipefail
 
-REPO_OWNER="${REPO_OWNER:-byJoey}"
-REPO_NAME="${REPO_NAME:-cfnew}"
-ASSET_NAME="${ASSET_NAME:-Pages.zip}"
 TARGET_DIR="${TARGET_DIR:-site}"
 VERSION_FILE="${VERSION_FILE:-.cfnew-release-version}"
-API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
+release_tag="${RELEASE_TAG:-}"
 
-echo "Fetching latest release metadata from ${API_URL}"
-curl_args=(
-  -fsSL
-  -H "Accept: application/vnd.github+json"
-  -H "X-GitHub-Api-Version: 2022-11-28"
-  -H "User-Agent: cfnew-auto-update"
-)
-
-if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-  curl_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+if [[ -z "$release_tag" ]]; then
+  curl_args=(-fsSL --retry 2 --max-time 30)
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    curl_args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  fi
+  release_tag="$(curl "${curl_args[@]}" https://api.github.com/repos/byJoey/cfnew/releases/latest \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
 fi
 
-release_json="$(curl "${curl_args[@]}" "${API_URL}")"
-
-export RELEASE_JSON="${release_json}"
-export ASSET_NAME
-
-tag_name="$(
-  python3 - <<'PY'
-import json
-import os
-
-data = json.loads(os.environ["RELEASE_JSON"])
-print(data["tag_name"])
-PY
-)"
-
-asset_url="$(
-  python3 - <<'PY'
-import json
-import os
-import sys
-
-data = json.loads(os.environ["RELEASE_JSON"])
-asset_name = os.environ["ASSET_NAME"]
-
-for asset in data.get("assets", []):
-    if asset.get("name") == asset_name:
-        print(asset["browser_download_url"])
-        break
-else:
-    sys.exit(f"Could not find asset: {asset_name}")
-PY
-)"
-
-current_tag=""
-if [[ -f "${VERSION_FILE}" ]]; then
-  current_tag="$(<"${VERSION_FILE}")"
+if [[ ! "$release_tag" =~ ^v[0-9][a-zA-Z0-9._-]*$ ]]; then
+  echo "Invalid CFnew release tag." >&2
+  exit 1
 fi
 
-if [[ "${current_tag}" == "${tag_name}" ]]; then
-  echo "Latest release ${tag_name} is already synced. Nothing to do."
+if [[ -f "$VERSION_FILE" && "$(tr -d '\r' < "$VERSION_FILE")" == "$release_tag" ]]; then
+  echo "CFnew $release_tag is already synced."
   exit 0
 fi
 
 work_dir="$(mktemp -d)"
-archive_path="${work_dir}/${ASSET_NAME}"
-extract_dir="${work_dir}/extracted"
+trap 'rm -rf "$work_dir"' EXIT
 
-cleanup() {
-  rm -rf "${work_dir}"
+release_url="https://github.com/byJoey/cfnew/releases/download/$release_tag"
+curl -fsSL --retry 2 --max-time 60 "$release_url/Pages.zip" -o "$work_dir/Pages.zip"
+curl -fsSL --retry 2 --max-time 30 "$release_url/SHA256SUMS.txt" -o "$work_dir/SHA256SUMS.txt"
+
+verify_file() {
+  local manifest="$1" file="$2" expected
+  expected="$(awk -v name="${file##*/}" '$2 == name || $2 == "*" name { print $1 }' "$manifest")"
+  if [[ ! "$expected" =~ ^[a-fA-F0-9]{64}$ ]]; then
+    echo "Missing or invalid SHA-256 for ${file##*/}." >&2
+    return 1
+  fi
+  printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
 }
 
-trap cleanup EXIT
+verify_file "$work_dir/SHA256SUMS.txt" "$work_dir/Pages.zip"
+unzip -q "$work_dir/Pages.zip" -d "$work_dir/extracted"
+verify_file "$work_dir/SHA256SUMS.txt" "$work_dir/extracted/_worker.js"
 
-mkdir -p "${extract_dir}" "${TARGET_DIR}"
-
-echo "Downloading ${ASSET_NAME} from ${asset_url}"
-curl -fL "${asset_url}" -o "${archive_path}"
-
-echo "Extracting archive into temporary directory"
-unzip -oq "${archive_path}" -d "${extract_dir}"
-
-echo "Syncing extracted files into ${TARGET_DIR}"
-rsync -a --delete "${extract_dir}/" "${TARGET_DIR}/"
-
-printf "%s\n" "${tag_name}" > "${VERSION_FILE}"
-echo "Synced cfnew release ${tag_name} into ${TARGET_DIR}"
+mkdir -p "$TARGET_DIR"
+rsync -a --delete "$work_dir/extracted/" "$TARGET_DIR/"
+printf '%s\n' "$release_tag" > "$VERSION_FILE"
+echo "Synced verified CFnew $release_tag into $TARGET_DIR."

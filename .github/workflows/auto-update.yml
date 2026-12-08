@@ -2,12 +2,13 @@ name: Auto Update CFNEW
 
 on:
   schedule:
-    # GitHub Actions cron uses UTC: 00:00 / 06:00 / 12:00 / 18:00.
-    - cron: "0 */6 * * *"
+    # 09:17 Beijing time (UTC+8).
+    - cron: "17 1 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+  checks: read
 
 concurrency:
   group: auto-update-cfnew
@@ -16,40 +17,126 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
+
+    env:
+      CF_PAGES_CHECK: "Cloudflare Pages: cfnew-pages-v2"
+      CF_PAGES_URL: https://cfnew-pages-v2.pages.dev/
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Make sync script executable
-        run: chmod +x scripts/sync-cfnew.sh
-
-      - name: Sync latest cfnew Pages release
+      - name: Compare release with repository version
+        id: release
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPO_OWNER: byJoey
-          REPO_NAME: cfnew
-          ASSET_NAME: Pages.zip
-          TARGET_DIR: site
-          VERSION_FILE: .cfnew-release-version
-        run: ./scripts/sync-cfnew.sh
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest="$(gh api repos/byJoey/cfnew/releases/latest --jq .tag_name)"
+          if [[ ! "$latest" =~ ^v[0-9][a-zA-Z0-9._-]*$ ]]; then
+            echo "::error::Unexpected CFnew release tag."
+            exit 1
+          fi
+
+          current_file="$(mktemp)"
+          trap 'rm -f "$current_file"' EXIT
+          status="$(curl --silent --show-error --retry 2 --max-time 20 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github.raw+json" \
+            --output "$current_file" --write-out '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.cfnew-release-version?ref=$GITHUB_SHA")"
+          case "$status" in
+            200) current="$(cat "$current_file")"; current="${current%$'\r'}" ;;
+            404) current="" ;;
+            *) echo "::error::Could not read the repository version (HTTP $status)."; exit 1 ;;
+          esac
+          printf 'tag=%s\n' "$latest" >> "$GITHUB_OUTPUT"
+          if [[ "$latest" == "$current" ]]; then
+            echo "CFnew $latest is already synced."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "CFnew $latest is available."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.release.outputs.changed == 'true'
+        uses: actions/checkout@v4
+
+      - name: Verify and sync the release package
+        if: steps.release.outputs.changed == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: bash scripts/sync-cfnew.sh
 
       - name: Commit and push changes
+        if: steps.release.outputs.changed == 'true'
+        id: push
+        shell: bash
         run: |
           set -euo pipefail
 
-          git config user.name "auto-update-bot"
-          git config user.email "bot@users.noreply.github.com"
           git add -A site .cfnew-release-version
-
           if git diff --cached --quiet; then
-            echo "No changes detected. Nothing to commit."
+            echo "No changes detected."
             exit 0
           fi
+
+          git config user.name "auto-update-bot"
+          git config user.email "bot@users.noreply.github.com"
 
           release_version="$(cat .cfnew-release-version)"
           git commit -m "chore: sync cfnew ${release_version}"
           git push
+          printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm Pages deployment and test the default domain
+        if: github.ref_name == github.event.repository.default_branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSHED_SHA: ${{ steps.push.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$PUSHED_SHA"
+          if [[ -z "$sha" ]]; then
+            sha="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits" \
+              -f path=.cfnew-release-version -f sha="$GITHUB_SHA" -f per_page=1 --jq '.[0].sha // empty')"
+          fi
+          if [[ -z "$sha" ]]; then
+            echo "::error::Cannot identify the commit for this CFnew release."
+            exit 1
+          fi
+
+          attempts=1
+          if [[ -n "$PUSHED_SHA" ]]; then
+            attempts=16
+          fi
+
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            result="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs" \
+              -f check_name="$CF_PAGES_CHECK" -f filter=latest \
+              --jq '[.check_runs[] | select(.app.slug == "cloudflare-workers-and-pages")][0] // {} |
+                if .status == "completed" then .conclusion else "pending" end')"
+            case "$result" in
+              success)
+                http="$(curl --fail --silent --show-error --retry 3 --retry-all-errors --max-time 15 \
+                  --output /dev/null --write-out '%{http_code}' "$CF_PAGES_URL")"
+                if [[ "$http" != 200 ]]; then
+                  echo "::error::The CFnew default domain returned HTTP $http."
+                  exit 1
+                fi
+                echo "Cloudflare Pages confirmed commit $sha and the default domain responded."
+                exit 0
+                ;;
+              pending)
+                if (( attempt < attempts )); then sleep 15; fi
+                ;;
+              *)
+                echo "::error::Cloudflare Pages check for $sha concluded $result."
+                exit 1
+                ;;
+            esac
+          done
+
+          echo "::error::No successful Cloudflare Pages deployment check was found for $sha."
+          exit 1

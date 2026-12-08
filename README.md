@@ -1,49 +1,16 @@
-# CFNEW Auto Update for Cloudflare Pages
+# CFnew Auto Update for Cloudflare Pages
 
-This repository mirrors the latest `byJoey/cfnew` release asset `Pages.zip`
-into the `site/` directory by using GitHub Actions. Cloudflare Pages can then
-deploy `site/` automatically after every synced commit.
+This repository mirrors the latest official [CFnew release](https://github.com/byJoey/cfnew/releases/latest) into `site/`. Cloudflare Pages deploys the `main` branch to [cfnew-pages-v2.pages.dev](https://cfnew-pages-v2.pages.dev/).
 
-## What is included
+## Update flow
 
-- `.github/workflows/auto-update.yml`
-  - Runs every 6 hours.
-  - Supports manual trigger from GitHub Actions.
-  - Commits only when files actually changed.
-- `scripts/sync-cfnew.sh`
-  - Reads the latest GitHub release metadata.
-  - Downloads `Pages.zip`.
-  - Extracts the archive into `site/`.
-  - Stores the synced release tag in `.cfnew-release-version`.
-  - Uses the workflow token for GitHub API requests when available.
-- `site/index.html`
-  - Placeholder page before the first successful sync.
+1. GitHub Actions checks once per day at 09:17 Beijing time (01:17 UTC). It can also be run manually using **Auto Update CFNEW → Run workflow**.
+2. The workflow compares the upstream tag with `.cfnew-release-version` using the GitHub API. The checkout is skipped when the tags match.
+3. For a new release, the script verifies `Pages.zip` and its root `_worker.js` against the upstream `SHA256SUMS.txt` before replacing `site/` and pushing the release commit.
+4. The workflow checks Cloudflare's GitHub result for the release commit and makes an HTTPS request to the project's default `.pages.dev` domain. With no new release, it checks the existing release commit and endpoint without creating a deployment.
 
-## Setup
+The Cloudflare check reports whether that commit deployed successfully. The default-domain request checks HTTPS availability. Neither check tests VLESS credentials or confirms that a later manual rollback is serving that same commit.
 
-1. Create a GitHub repository and push this project.
-2. In GitHub, open `Settings -> Actions -> General`.
-3. Set `Workflow permissions` to `Read and write permissions`.
-4. In Cloudflare Pages, connect this repository.
-5. Use these Pages settings:
-   - Framework preset: `None`
-   - Build command: leave empty
-   - Build output directory: `site`
-6. Run the workflow once from `Actions -> Auto Update CFNEW -> Run workflow`.
+## Pages configuration
 
-## Sync flow
-
-1. GitHub Actions fetches the latest release from `byJoey/cfnew`.
-2. The workflow looks for the `Pages.zip` asset.
-3. The archive is extracted into `site/`.
-4. If `site/` changed, the workflow commits and pushes the update.
-5. Cloudflare Pages detects the new commit and deploys the latest static site.
-
-## Notes
-
-- The schedule `0 */6 * * *` uses UTC in GitHub Actions.
-- The repository keeps workflow files and docs outside `site/`, so sync will not
-  overwrite project automation files.
-- If the upstream release asset name or structure changes, update:
-  - `.github/workflows/auto-update.yml`
-  - `scripts/sync-cfnew.sh`
+Use Git integration with `main` as the production branch, no build command, and `site` as the output directory. Set the production compatibility date to `2026-01-20`, configure the node UUID with variable `u`, and bind your KV namespace as `C` if needed. The default Pages domain can be used in the client and the CFnew panel.
